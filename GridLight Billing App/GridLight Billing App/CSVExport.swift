@@ -5,18 +5,22 @@ import UniformTypeIdentifiers
 enum CSVExport {
     nonisolated static func escape(_ value: String) -> String {
         // Excel-friendly CSV escaping.
-        if value.contains("\"") || value.contains(",") || value.contains("\n") || value.contains("\r") {
+        if value.contains("\"") || value.contains(separator) || value.contains(",") || value.contains("\n") || value.contains("\r") {
             return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
         }
         return value
     }
 
+    /// Semicolon, because Excel with Danish (and most European) settings expects it
+    /// and otherwise puts a whole row into one column.
+    nonisolated static let separator = ";"
+
     nonisolated static func makeCSV(headers: [String], rows: [[String]]) -> String {
         var lines: [String] = []
         lines.reserveCapacity(rows.count + 1)
-        lines.append(headers.map(escape).joined(separator: ","))
+        lines.append(headers.map(escape).joined(separator: separator))
         for row in rows {
-            lines.append(row.map(escape).joined(separator: ","))
+            lines.append(row.map(escape).joined(separator: separator))
         }
 
         // Add UTF-8 BOM for Excel (better Unicode handling).

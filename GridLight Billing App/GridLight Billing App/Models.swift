@@ -45,6 +45,9 @@ final class CustomerControllerSnapshot {
     var moduleCountsJSON: String?
     var cMeterCount: Int?
     var zMeterCount: Int?
+    /// How many of the C- and Z-meters were placed by estimate, because the meter
+    /// could not be linked to a specific control unit. `nil` for older readings.
+    var estimatedMeterCount: Int?
     var capturedAt: Date
 
     init(
@@ -57,6 +60,7 @@ final class CustomerControllerSnapshot {
         moduleCountsJSON: String? = nil,
         cMeterCount: Int? = 0,
         zMeterCount: Int? = 0,
+        estimatedMeterCount: Int? = nil,
         capturedAt: Date = Date()
     ) {
         self.id = id
@@ -68,6 +72,7 @@ final class CustomerControllerSnapshot {
         self.moduleCountsJSON = moduleCountsJSON
         self.cMeterCount = cMeterCount
         self.zMeterCount = zMeterCount
+        self.estimatedMeterCount = estimatedMeterCount
         self.capturedAt = capturedAt
     }
 }
@@ -144,6 +149,9 @@ final class PartnerCustomerMembership {
 
     var validFrom: Date
     var validTo: Date?
+    /// When this membership was last changed. Decides which copy wins when two devices sync.
+    /// `nil` for memberships created before this was tracked.
+    var updatedAt: Date?
 
     init(
         id: UUID = UUID(),
@@ -154,7 +162,8 @@ final class PartnerCustomerMembership {
         customerId: Int,
         customerName: String? = nil,
         validFrom: Date = Date(),
-        validTo: Date? = nil
+        validTo: Date? = nil,
+        updatedAt: Date? = Date()
     ) {
         self.id = id
         self.partnerId = partnerId
@@ -165,12 +174,30 @@ final class PartnerCustomerMembership {
         self.customerName = customerName
         self.validFrom = validFrom
         self.validTo = validTo
+        self.updatedAt = updatedAt
     }
 
     func isActive(at timestamp: Date) -> Bool {
         if validFrom > timestamp { return false }
         if let validTo, validTo <= timestamp { return false }
         return true
+    }
+}
+
+/// Marks a synced row as deleted. Without it, a row deleted on this device would be
+/// copied back from Supabase (or from another device) at the next sync.
+@Model
+final class DeletedRecord {
+    /// The id of the deleted row.
+    @Attribute(.unique) var id: UUID
+    /// The Supabase table the row belongs to.
+    var tableName: String
+    var deletedAt: Date
+
+    init(id: UUID, tableName: String, deletedAt: Date = Date()) {
+        self.id = id
+        self.tableName = tableName
+        self.deletedAt = deletedAt
     }
 }
 

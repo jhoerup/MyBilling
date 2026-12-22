@@ -47,11 +47,32 @@ enum ModuleClassifier {
     ]
 
     static func classify(controller: Controller) -> ModuleType {
-        let serial = controller.unitSerial
-        let serialLower = serial.lowercased()
+        classify(serial: controller.unitSerial, type: controller.type)
+    }
 
+    static func classify(segment: Segment) -> ModuleType {
+        classify(serial: segment.unitSerial, type: segment.type)
+    }
+
+    /// The module type implied by a serial number alone, from the known Grid serial ranges.
+    static func typeFromSerialRange(_ serial: String) -> ModuleType? {
+        guard let serialInt = Int(serial) else { return nil }
+        // LTE
+        if inRange(serialInt, 2900100000, 2900199999) { return .gridDOT_LTE }
+        if inRange(serialInt, 2900200000, 2900299999) { return .gridCPU_LTE }
+        // LoRa
+        if inRange(serialInt, 2400100000, 2400199999) { return .gridDOT_LoRa }
+        if inRange(serialInt, 2400200000, 2400209999) { return .gridCPU_LoRa }
+        if inRange(serialInt, 2400290000, 2400299999) { return .gridDOT_LoRa } // observed in installations export
+        return nil
+    }
+
+    /// Classifies a unit from its serial number and the type the server reports.
+    /// Controllers and segments share this, so the same unit always gets the same type.
+    static func classify(serial: String, type: String?) -> ModuleType {
+        let serialLower = serial.lowercased()
         let foldedType: String? = {
-            guard let t = controller.type?.trimmingCharacters(in: .whitespacesAndNewlines), t.isEmpty == false else { return nil }
+            guard let t = type?.trimmingCharacters(in: .whitespacesAndNewlines), t.isEmpty == false else { return nil }
             return t
                 .lowercased()
                 .replacingOccurrences(of: " ", with: "")
@@ -59,93 +80,29 @@ enum ModuleClassifier {
                 .replacingOccurrences(of: "-", with: "")
         }()
 
-        // AmsCPU serial numbers start with 2004 (per Amplex convention).
-        if serialLower.hasPrefix("2004") {
-            if let foldedType, (foldedType == "amscpu-io" || foldedType == "amscpuio") { return .amsCPU_IO }
-            return .amsCPU
-        }
+        // An explicit radar type is more specific than a serial range: radar units
+        // share the gridDOT ranges and could otherwise never be told apart.
+        if foldedType?.contains("radar") == true { return .gridDOT_Radar }
+
+        // Some installations report a generic type (e.g. "AmsCPU") even for gridDOT/gridCPU,
+        // so the Grid serial ranges come before the reported type.
+        if let fromRange = typeFromSerialRange(serial) { return fromRange }
 
         // AmpIO is reliably reported via type.
-        if let foldedType, foldedType == "ampio" {
-            return .ampIO
-        }
-
-        // Grid families: classify primarily by serial ranges, because some servers report a generic
-        // `type` (often "AmsCPU") even for gridDOT/gridCPU.
-        if let serialInt = Int(serial) {
-            // LTE
-            if inRange(serialInt, 2900100000, 2900199999) { return .gridDOT_LTE }
-            if inRange(serialInt, 2900200000, 2900299999) { return .gridCPU_LTE }
-
-            // LoRa
-            if inRange(serialInt, 2400100000, 2400199999) { return .gridDOT_LoRa }
-            if inRange(serialInt, 2400200000, 2400209999) { return .gridCPU_LoRa }
-            if inRange(serialInt, 2400290000, 2400299999) { return .gridDOT_LoRa } // observed in installations export
-        }
-
-        // Last-resort: trust type for AmsCPU if present (some non-2004 serials may be legacy).
-        if let foldedType {
-            if foldedType.contains("griddot") {
-                if foldedType.contains("radar") { return .gridDOT_Radar }
-                if serialLower.hasPrefix("24") { return .gridDOT_LoRa }
-                if serialLower.hasPrefix("29") { return .gridDOT_LTE }
-                return .gridDOT_LTE
-            }
-            if foldedType.contains("gridcpu") {
-                if serialLower.hasPrefix("24") { return .gridCPU_LoRa }
-                if serialLower.hasPrefix("29") { return .gridCPU_LTE }
-                return .gridCPU_LTE
-            }
-            if foldedType == "amscpu" { return .amsCPU }
-            if foldedType == "amscpuio" { return .amsCPU_IO }
-            if foldedType.contains("radar") { return .gridDOT_Radar }
-        }
-
-        return .unknown
-    }
-
-    static func classify(segment: Segment) -> ModuleType {
-        let serial = segment.unitSerial
-        let serialLower = serial.lowercased()
-
-        let foldedType: String? = {
-            guard let t = segment.type?.trimmingCharacters(in: .whitespacesAndNewlines), t.isEmpty == false else { return nil }
-            return t.lowercased().replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "")
-        }()
-
-        // IMPORTANT: Some installations report a generic segment type (e.g. "AmsCPU") even for gridDOT/gridCPU.
-        // Always prefer serial-based Grid classification first.
-        if let serialInt = Int(serial) {
-            // LTE
-            if inRange(serialInt, 2900100000, 2900199999) { return .gridDOT_LTE }
-            if inRange(serialInt, 2900200000, 2900299999) { return .gridCPU_LTE }
-
-            // LoRa
-            if inRange(serialInt, 2400100000, 2400199999) { return .gridDOT_LoRa }
-            if inRange(serialInt, 2400200000, 2400209999) { return .gridCPU_LoRa }
-            if inRange(serialInt, 2400290000, 2400299999) { return .gridDOT_LoRa }
-        }
-
         if foldedType == "ampio" { return .ampIO }
 
         // GridLight UI export uses Type = gridDOT/gridCPU and serial prefix 24/29 for LoRa/LTE.
         if foldedType?.contains("griddot") == true {
-            if foldedType?.contains("radar") == true { return .gridDOT_Radar }
             return serialLower.hasPrefix("24") ? .gridDOT_LoRa : .gridDOT_LTE
         }
         if foldedType?.contains("gridcpu") == true {
             return serialLower.hasPrefix("24") ? .gridCPU_LoRa : .gridCPU_LTE
         }
 
-        // AmsCPU family (serial prefix 2004, or explicit segment type).
-        if foldedType == "amscpu-io" || foldedType == "amscpuio" { return .amsCPU_IO }
+        // AmsCPU family (serial prefix 2004, or explicit type).
+        if foldedType == "amscpuio" { return .amsCPU_IO }
         if serialLower.hasPrefix("2004") { return .amsCPU }
         if foldedType == "amscpu" { return .amsCPU }
-
-        // Last resort: if it looks like grid serial but type missing, assume dot/cpu by prefix bucket.
-        if serialLower.hasPrefix("24") || serialLower.hasPrefix("29") {
-            return .unknown
-        }
 
         return .unknown
     }
@@ -157,8 +114,21 @@ enum ModuleClassifier {
         }
     }
 
+    /// Parsed counts per JSON text. The same few texts occur in thousands of snapshots and
+    /// are read on every screen update, so parsing each one only once matters.
+    private static var parsedCountsCache: [String: [(name: String, count: Int)]] = [:]
+
     static func orderedCounts(fromJSON json: String?) -> [(name: String, count: Int)] {
-        guard let json, json.isEmpty == false, let data = json.data(using: .utf8) else { return [] }
+        guard let json, json.isEmpty == false else { return [] }
+        if let cached = parsedCountsCache[json] { return cached }
+        let parsed = parseOrderedCounts(json)
+        if parsedCountsCache.count > 20_000 { parsedCountsCache.removeAll(keepingCapacity: true) }
+        parsedCountsCache[json] = parsed
+        return parsed
+    }
+
+    private static func parseOrderedCounts(_ json: String) -> [(name: String, count: Int)] {
+        guard let data = json.data(using: .utf8) else { return [] }
         guard let obj = try? JSONSerialization.jsonObject(with: data),
               let dict = obj as? [String: Any]
         else { return [] }

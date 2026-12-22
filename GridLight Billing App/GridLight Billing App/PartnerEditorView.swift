@@ -122,6 +122,9 @@ struct PartnerEditorView: View {
         errorMessage = nil
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let now = Date()
+        // Membership changes count for the whole current day. Today's reading was usually taken
+        // before the edit, and would otherwise not reflect it until the next refresh.
+        let today = Calendar.current.startOfDay(for: now)
 
         let partnerObj: Partner
         if let partner {
@@ -139,10 +142,13 @@ struct PartnerEditorView: View {
         for m in active {
             let key = "\(m.serverId.uuidString)|\(m.customerId)"
             if selectedKeys.contains(key) == false {
-                m.validTo = now
-            } else {
+                // Never before the start, e.g. when a customer is added and removed the same day.
+                m.validTo = max(today, m.validFrom)
+                m.updatedAt = now
+            } else if m.partnerName != partnerObj.name {
                 // keep partner name in sync for history display
                 m.partnerName = partnerObj.name
+                m.updatedAt = now
             }
         }
 
@@ -158,8 +164,9 @@ struct PartnerEditorView: View {
                     serverName: opt.serverName,
                     customerId: opt.customerId,
                     customerName: opt.customerName,
-                    validFrom: now,
-                    validTo: nil
+                    validFrom: today,
+                    validTo: nil,
+                    updatedAt: now
                 )
             )
         }

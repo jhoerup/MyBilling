@@ -10,6 +10,8 @@ struct CustomerRow: Identifiable, Hashable {
     let moduleCounts: [ModuleType: Int]
     let cMeterCount: Int
     let zMeterCount: Int
+    /// How many of the meters were placed by estimate rather than matched to a unit.
+    var estimatedMeterCount: Int = 0
     let capturedAt: Date
 }
 
@@ -20,8 +22,32 @@ final class AppViewModel: ObservableObject {
     @Published var lastErrorMessage: String?
     @Published var lastRefreshedAtByServer: [UUID: Date] = [:]
 
+    /// The latest failure per server. Kept until that server refreshes successfully, so one
+    /// server's error is not wiped out when the next server starts refreshing.
+    private var errorMessagesByServer: [UUID: String] = [:]
+
+    private func setError(_ message: String?, for server: GLServerConfig) {
+        errorMessagesByServer[server.id] = message
+        let messages = errorMessagesByServer.values.sorted()
+        lastErrorMessage = messages.isEmpty ? nil : messages.joined(separator: "\n\n")
+    }
+
+    /// Runs an optional fetch. Connection problems and server errors are passed on, so a
+    /// temporary outage aborts the refresh instead of being stored as "no data". Answers the
+    /// server does not support (4xx, unknown JSON shape) still count as an empty list.
+    private func fetchOptional<T>(_ operation: () async throws -> [T]) async throws -> [T] {
+        do {
+            return try await operation()
+        } catch let AmplexAPIError.httpError(code, _) where code < 500 {
+            return []
+        } catch AmplexAPIError.unexpectedJSONShape {
+            return []
+        }
+    }
+
     func refresh(server: GLServerConfig, modelContext: ModelContext) async {
-        lastErrorMessage = nil
+        // A second refresh of the same server while one is running would store duplicate readings.
+        guard isRefreshingServerIds.contains(server.id) == false else { return }
         isRefreshingServerIds.insert(server.id)
         defer { isRefreshingServerIds.remove(server.id) }
 
@@ -35,13 +61,17 @@ final class AppViewModel: ObservableObject {
             _ = try await client.systemReady()
 
             let customers = try await client.fetchCustomersBestEffort()
-            let namesByCustomerId = Dictionary(uniqueKeysWithValues: customers.map { ($0.id, $0.name) })
+            // The same ID can occur twice in a server's list; keep the first name.
+            let namesByCustomerId = Dictionary(
+                customers.filter { $0.name.isEmpty == false }.map { ($0.id, $0.name) },
+                uniquingKeysWith: { first, _ in first }
+            )
 
             // Prefer fetching controllers per-customer for accurate "control unit" counts.
             // If we can't list customers, fall back to deriving customerIds from the all-customers endpoint.
             let customerIds: [Int]
             if customers.isEmpty == false {
-                customerIds = customers.map(\.id).sorted()
+                customerIds = Array(Set(customers.map(\.id))).sorted()
             } else {
                 let all = try await client.fetchControllersAllCustomers()
                 customerIds = Array(Set(all.map(\.customerId))).sorted()
@@ -51,7 +81,7 @@ final class AppViewModel: ObservableObject {
             var rows: [CustomerRow] = []
             rows.reserveCapacity(customerIds.count)
             var nodeLocations: [NodeLocation] = []
-            let allMeters = (try? await client.fetchMetersAllCustomersBestEffort()) ?? []
+            let allMeters = try await fetchOptional { try await client.fetchMetersAllCustomersBestEffort() }
             let allMetersGroupedByCustomer = Dictionary(grouping: allMeters.compactMap { meter -> (Int, Meter)? in
                 guard let customerId = meter.customerId else { return nil }
                 return (customerId, meter)
@@ -62,12 +92,12 @@ final class AppViewModel: ObservableObject {
                 // GridLight UI "Control units" aligns with unique segment controllers, not the raw controller list.
                 // Use segments to avoid over-counting.
                 let segments = try await client.fetchSegments(customerId: customerId)
-                let controllers = (try? await client.fetchControllers(customerId: customerId)) ?? []
+                let controllers = try await fetchOptional { try await client.fetchControllers(customerId: customerId) }
                 let meters: [Meter]
                 if allMeters.isEmpty == false, globalMetersHaveCustomerId {
                     meters = allMetersGroupedByCustomer[customerId] ?? []
                 } else {
-                    meters = (try? await client.fetchMeters(customerId: customerId)) ?? []
+                    meters = try await fetchOptional { try await client.fetchMeters(customerId: customerId) }
                 }
 
                 // Collect node locations for the map from the gateway node tree.
@@ -215,7 +245,15 @@ final class AppViewModel: ObservableObject {
                         let t = ModuleClassifier.classify(segment: seg)
                         perUnit[t, default: 0] += 1
                     }
-                    let chosen = perUnit.max(by: { $0.value < $1.value })?.key ?? .unknown
+                    // On a tie, prefer a known type and then the fixed display order. Dictionary
+                    // order alone would let the result change from one app launch to the next.
+                    func rank(_ type: ModuleType) -> Int {
+                        if type == .unknown { return Int.max }
+                        return ModuleClassifier.displayOrder.firstIndex(of: type) ?? (Int.max - 1)
+                    }
+                    let chosen = perUnit.max(by: { a, b in
+                        a.value != b.value ? a.value < b.value : rank(a.key) > rank(b.key)
+                    })?.key ?? .unknown
                     moduleCounts[chosen, default: 0] += 1
                     if let unitSerial = unitSegments.first?.unitSerial {
                         segmentModuleTypeByUnit[unitSerial] = chosen
@@ -244,19 +282,11 @@ final class AppViewModel: ObservableObject {
                     let meterCategoryType: ModuleType = {
                         if let controllerType, controllerType != .unknown { return controllerType }
                         if let segmentType, segmentType != .unknown { return segmentType }
-                        if unitSerial.hasPrefix("2004") { return .amsCPU }
-                        if let serialInt = Int(unitSerial) {
-                            if (2_900_100_000...2_900_199_999).contains(serialInt) { return .gridDOT_LTE }
-                            if (2_900_200_000...2_900_299_999).contains(serialInt) { return .gridCPU_LTE }
-                            if (2_400_100_000...2_400_199_999).contains(serialInt) { return .gridDOT_LoRa }
-                            if (2_400_200_000...2_400_209_999).contains(serialInt) { return .gridCPU_LoRa }
-                            if (2_400_290_000...2_400_299_999).contains(serialInt) { return .gridDOT_LoRa }
-                        }
-                        return .unknown
+                        return ModuleClassifier.classify(serial: unitSerial, type: nil)
                     }()
 
                     switch meterCategoryType {
-                    case .ampIO, .amsCPU, .gridCPU_LTE, .gridCPU_LoRa:
+                    case .ampIO, .amsCPU, .amsCPU_IO, .gridCPU_LTE, .gridCPU_LoRa:
                         cMeterCount += 1
                         countedCategoryKeys.insert(unitSerial)
                     case .gridDOT_LTE, .gridDOT_LoRa, .gridDOT_Radar:
@@ -276,7 +306,7 @@ final class AppViewModel: ObservableObject {
                     let segmentType = segmentModuleTypeByKey[rawKey] ?? segmentModuleTypeByKey[normalizedKey]
                     guard let segmentType, segmentType != .unknown else { continue }
                     switch segmentType {
-                    case .ampIO, .amsCPU, .gridCPU_LTE, .gridCPU_LoRa:
+                    case .ampIO, .amsCPU, .amsCPU_IO, .gridCPU_LTE, .gridCPU_LoRa:
                         cMeterCount += 1
                         countedCategoryKeys.insert(normalizedKey)
                     case .gridDOT_LTE, .gridDOT_LoRa, .gridDOT_Radar:
@@ -294,7 +324,7 @@ final class AppViewModel: ObservableObject {
                 var zEligibleFromControllers = 0
                 for type in controllerTypes {
                     switch type {
-                    case .ampIO, .amsCPU, .gridCPU_LTE, .gridCPU_LoRa:
+                    case .ampIO, .amsCPU, .amsCPU_IO, .gridCPU_LTE, .gridCPU_LoRa:
                         cEligibleFromControllers += 1
                     case .gridDOT_LTE, .gridDOT_LoRa, .gridDOT_Radar:
                         zEligibleFromControllers += 1
@@ -307,7 +337,8 @@ final class AppViewModel: ObservableObject {
                 let cAmsCPU: Int = moduleCounts[.amsCPU] ?? 0
                 let cGridCPU_LTE: Int = moduleCounts[.gridCPU_LTE] ?? 0
                 let cGridCPU_LoRa: Int = moduleCounts[.gridCPU_LoRa] ?? 0
-                let cEligibleFromModules = cAmpIO + cAmsCPU + cGridCPU_LTE + cGridCPU_LoRa
+                let cAmsCPU_IO: Int = moduleCounts[.amsCPU_IO] ?? 0
+                let cEligibleFromModules = cAmpIO + cAmsCPU + cAmsCPU_IO + cGridCPU_LTE + cGridCPU_LoRa
                 let zDOT_LTE: Int = moduleCounts[.gridDOT_LTE] ?? 0
                 let zDOT_LoRa: Int = moduleCounts[.gridDOT_LoRa] ?? 0
                 let zDOT_Radar: Int = moduleCounts[.gridDOT_Radar] ?? 0
@@ -327,6 +358,10 @@ final class AppViewModel: ObservableObject {
                     return (cPart, zPart)
                 }
 
+                // Meters that could not be linked to a unit are distributed by the customer's
+                // module composition. The number placed this way is stored with the reading,
+                // so it is visible that part of the split is an estimate.
+                var estimatedMeterCount = 0
                 if unmatchedMeterUnits > 0 && totalEligible > 0 {
                     let cRoom = max(0, cEligible - cMeterCount)
                     let zRoom = max(0, zEligible - zMeterCount)
@@ -343,6 +378,7 @@ final class AppViewModel: ObservableObject {
                         }
                         cMeterCount += cAdd
                         zMeterCount += zAdd
+                        estimatedMeterCount += cAdd + zAdd
                         unmatchedMeterUnits -= (cAdd + zAdd)
                     }
                 }
@@ -352,6 +388,7 @@ final class AppViewModel: ObservableObject {
                     let (cAdd, zAdd) = proportionalSplit(total: estimateTotal, cWeight: cEligible, zWeight: zEligible)
                     cMeterCount += cAdd
                     zMeterCount += zAdd
+                    estimatedMeterCount += cAdd + zAdd
                 }
 
 #if DEBUG
@@ -372,12 +409,36 @@ final class AppViewModel: ObservableObject {
                         moduleCounts: moduleCounts,
                         cMeterCount: cMeterCount,
                         zMeterCount: zMeterCount,
+                        estimatedMeterCount: estimatedMeterCount,
                         capturedAt: now
                     )
                 )
             }
 
             rows.sort(by: { $0.customerId < $1.customerId })
+
+            // A server that had modules at the last refresh and now reports none at all has
+            // answered with empty lists. Storing that would put a hole in the history, so the
+            // refresh is discarded and the previous numbers are kept.
+            let serverId = server.id
+            let refreshedTotal = rows.reduce(0) { $0 + $1.moduleCounts.values.reduce(0, +) }
+            if refreshedTotal == 0 {
+                let stored = (try? modelContext.fetch(
+                    FetchDescriptor<CustomerControllerSnapshot>(predicate: #Predicate { $0.serverId == serverId })
+                )) ?? []
+                let lastCapture = stored.map(\.capturedAt).max()
+                let previousTotal = stored
+                    .filter { $0.capturedAt == lastCapture }
+                    .reduce(0) { $0 + SnapshotHistory.moduleTotal($1) }
+                if previousTotal > 0 {
+                    setError("""
+                    “\(server.name)” returned no modules for any customer, although \(previousTotal) were registered at the last refresh.
+
+                    The reading was not saved. Try refreshing again.
+                    """, for: server)
+                    return
+                }
+            }
 
             customerRowsByServer[server.id] = rows
             lastRefreshedAtByServer[server.id] = now
@@ -392,13 +453,13 @@ final class AppViewModel: ObservableObject {
                     moduleCountsJSON: ModuleClassifier.encodeCountsJSON(row.moduleCounts),
                     cMeterCount: row.cMeterCount,
                     zMeterCount: row.zMeterCount,
+                    estimatedMeterCount: row.estimatedMeterCount,
                     capturedAt: row.capturedAt
                 )
                 modelContext.insert(snapshot)
             }
 
             // Replace stored node locations for this server with the freshly fetched set.
-            let serverId = server.id
             let existingLocations = (try? modelContext.fetch(
                 FetchDescriptor<NodeLocation>(predicate: #Predicate { $0.serverId == serverId })
             )) ?? []
@@ -408,8 +469,13 @@ final class AppViewModel: ObservableObject {
             for location in nodeLocations {
                 modelContext.insert(location)
             }
+
+            // If the server has handed out new customer IDs, move existing history,
+            // partner memberships and billing links over to them (matched on customer name).
+            CustomerIdentityReconciler.reconcile(modelContext: modelContext)
+            setError(nil, for: server)
         } catch {
-            lastErrorMessage = formatErrorMessage(error, server: server)
+            setError(formatErrorMessage(error, server: server), for: server)
         }
     }
 

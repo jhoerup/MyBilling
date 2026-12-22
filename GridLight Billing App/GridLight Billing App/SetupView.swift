@@ -11,6 +11,10 @@ struct SetupView: View {
     @State private var economicGrantToken: String = ""
     @State private var hasStoredEconomicToken: Bool = false
     @State private var economicTokenError: String?
+    @State private var supabaseEmail: String = ""
+    @State private var supabasePassword: String = ""
+    @State private var supabaseSignInError: String?
+    @State private var isSigningInToSupabase = false
 
     var body: some View {
         NavigationStack {
@@ -28,6 +32,50 @@ struct SetupView: View {
                         DataCleanupView()
                     } label: {
                         Label("Data cleanup", systemImage: "trash")
+                    }
+                }
+
+                Section("Supabase sync") {
+                    let syncStatus = SupabaseSyncStatus.shared
+
+                    if let email = syncStatus.signedInEmail {
+                        Label("Signed in as \(email)", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        Button("Sign Out") {
+                            signOutOfSupabase()
+                        }
+                    } else {
+                        Text("Sign in with a Supabase user to share servers, partners and history between devices. Without it, a protected database can neither be read nor written.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("E-mail", text: $supabaseEmail)
+                            .textContentType(.username)
+                        SecureField("Password", text: $supabasePassword)
+                            .textContentType(.password)
+                        Button(isSigningInToSupabase ? "Signing In…" : "Sign In") {
+                            signInToSupabase()
+                        }
+                        .disabled(
+                            isSigningInToSupabase
+                                || supabaseEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || supabasePassword.isEmpty
+                        )
+                    }
+
+                    if let supabaseSignInError {
+                        Text(supabaseSignInError)
+                            .foregroundStyle(.red)
+                            .font(.caption)
+                    }
+
+                    if let syncError = syncStatus.lastError {
+                        Label(syncError, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .font(.caption)
+                    } else if let lastSuccess = syncStatus.lastSuccessAt {
+                        Text("Last synced \(lastSuccess, format: Date.FormatStyle(date: .abbreviated, time: .shortened))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -131,6 +179,34 @@ struct SetupView: View {
         .onAppear {
             hasStoredEconomicToken = (try? Keychain.readEconomicGrantToken()) != nil
         }
+        .task {
+            SupabaseSyncStatus.shared.signedInEmail = await SupabaseAuth.shared.currentEmail()
+        }
+    }
+
+    private func signInToSupabase() {
+        supabaseSignInError = nil
+        isSigningInToSupabase = true
+        let email = supabaseEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let password = supabasePassword
+        Task {
+            defer { isSigningInToSupabase = false }
+            do {
+                try await SupabaseAuth.shared.signIn(email: email, password: password)
+                supabasePassword = ""
+                SupabaseSyncStatus.shared.signedInEmail = await SupabaseAuth.shared.currentEmail()
+                await SupabaseSyncService.shared.reconcileAll(modelContext: modelContext)
+            } catch {
+                supabaseSignInError = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+            }
+        }
+    }
+
+    private func signOutOfSupabase() {
+        Task {
+            await SupabaseAuth.shared.signOut()
+            SupabaseSyncStatus.shared.signedInEmail = nil
+        }
     }
 
     private func saveEconomicGrantToken() {
@@ -147,6 +223,7 @@ struct SetupView: View {
     private func deleteServers(_ servers: [GLServerConfig]) {
         for server in servers {
             try? Keychain.deleteAPIKey(serverId: server.id)
+            modelContext.insert(DeletedRecord(id: server.id, tableName: SupabaseTable.servers))
             modelContext.delete(server)
         }
         Task {
@@ -304,7 +381,7 @@ private struct ServerEditorView: View {
             server.username = trimmedUser
             server.updatedAt = Date()
             if apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
-                do { try Keychain.upsertAPIKey(apiKey, serverId: server.id) } catch {
+                do { try Keychain.upsertAPIKey(apiKey.trimmingCharacters(in: .whitespacesAndNewlines), serverId: server.id) } catch {
                     errorMessage = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
                     return
                 }
@@ -317,7 +394,7 @@ private struct ServerEditorView: View {
                 isEnabled: true
             )
             modelContext.insert(newServer)
-            do { try Keychain.upsertAPIKey(apiKey, serverId: newServer.id) } catch {
+            do { try Keychain.upsertAPIKey(apiKey.trimmingCharacters(in: .whitespacesAndNewlines), serverId: newServer.id) } catch {
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
                 modelContext.delete(newServer)
                 return

@@ -76,6 +76,54 @@ enum Keychain {
         guard status == errSecSuccess else { throw KeychainError.unexpectedStatus(status) }
     }
 
+    // MARK: – Generic values
+
+    nonisolated static func readValue(account: String) throws -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "dk.amplex.gridlight.billing",
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else { throw KeychainError.unexpectedStatus(status) }
+        guard let data = item as? Data, let value = String(data: data, encoding: .utf8) else {
+            throw KeychainError.invalidData
+        }
+        return value
+    }
+
+    nonisolated static func upsertValue(_ value: String, account: String) throws {
+        let data = Data(value.utf8)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "dk.amplex.gridlight.billing",
+            kSecAttrAccount as String: account
+        ]
+        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecSuccess { return }
+        if status != errSecItemNotFound { throw KeychainError.unexpectedStatus(status) }
+
+        var addQuery = query
+        addQuery[kSecValueData as String] = data
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        guard addStatus == errSecSuccess else { throw KeychainError.unexpectedStatus(addStatus) }
+    }
+
+    nonisolated static func deleteValue(account: String) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "dk.amplex.gridlight.billing",
+            kSecAttrAccount as String: account
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        if status == errSecItemNotFound { return }
+        guard status == errSecSuccess else { throw KeychainError.unexpectedStatus(status) }
+    }
+
     // MARK: – e-conomic Grant Token
 
     private static let economicGrantTokenAccount = "economic-grant-token"

@@ -75,13 +75,13 @@ struct DataCleanupView: View {
                 Button("Delete", role: .destructive) { deleteSelected() }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This will delete the selected rows from this app only.")
+                Text("This deletes the selected rows on this Mac and, at the next sync, on every other device.")
             }
             .alert("Delete all history?", isPresented: $confirmDeleteAll) {
                 Button("Delete All", role: .destructive) { deleteAll() }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This will delete all history rows from this app only.")
+                Text("This deletes all history on this Mac and, at the next sync, on every other device.")
             }
             .alert("Export failed", isPresented: exportErrorBinding) {
                 Button("OK", role: .cancel) {}
@@ -97,14 +97,22 @@ struct DataCleanupView: View {
         selection.removeAll()
 
         for snap in snapshots where ids.contains(snap.id) {
+            modelContext.insert(DeletedRecord(id: snap.id, tableName: SupabaseTable.snapshots))
             modelContext.delete(snap)
+        }
+        Task {
+            await SupabaseSyncService.shared.syncAll(modelContext: modelContext)
         }
     }
 
     private func deleteAll() {
         selection.removeAll()
         for snap in snapshots {
+            modelContext.insert(DeletedRecord(id: snap.id, tableName: SupabaseTable.snapshots))
             modelContext.delete(snap)
+        }
+        Task {
+            await SupabaseSyncService.shared.syncAll(modelContext: modelContext)
         }
     }
 

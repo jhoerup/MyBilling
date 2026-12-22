@@ -72,6 +72,9 @@ struct ContentView: View {
     @State private var isPresentingSetup = false
     @State private var isPickingHistoryDay = false
     @State private var selectedDay: Date = Calendar.current.startOfDay(for: Date())
+    /// The day that counted as "today" when it was last checked. Used to follow midnight.
+    @State private var todayMarker: Date = Calendar.current.startOfDay(for: Date())
+    @State private var derivedCache = SnapshotDerivedCache()
     @State private var exportErrorMessage: String?
     @State private var isPresentingPartnerEditor = false
     @State private var editingPartner: Partner?
@@ -124,6 +127,12 @@ struct ContentView: View {
                             .help(isRefreshingAnyServer ? "Refreshing..." : "Refresh all servers")
                             .disabled(hasEnabledServers == false || isRefreshingAnyServer)
                             .frame(width: 28)
+
+                            if let syncError = SupabaseSyncStatus.shared.lastError {
+                                Image(systemName: "exclamationmark.icloud")
+                                    .foregroundStyle(.orange)
+                                    .help(syncError)
+                            }
 
                             Button {
                                 isPickingHistoryDay.toggle()
@@ -236,9 +245,6 @@ struct ContentView: View {
                 try? await Task.sleep(nanoseconds: 90_000_000_000)
                 await reconcileNow()
             }
-        }
-        .task(id: membershipsSyncSignature) {
-            await SupabaseSyncService.shared.syncMemberships(memberships)
         }
     }
 
@@ -874,6 +880,8 @@ struct ContentView: View {
             deleteBillingCustomer: { deleteBillingCustomer(billingCustomerId: billingCustomerId) },
             confirmDeleteBillingCustomer: $confirmDeleteBillingCustomer
         )
+        // A new identity per customer, so invoices and the PDF of the previous customer are not kept.
+        .id(billingCustomerId)
     }
 
     @MainActor
@@ -908,7 +916,9 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                let rows = viewModel.customerRowsByServer[server.id] ?? latestRowsForServer(serverId: server.id)
+                // Always the stored readings for the selected day. The in-memory result of the last
+                // refresh would show today's numbers under a historical date.
+                let rows = latestRowsForServer(serverId: server.id)
                 if rows.isEmpty {
                     ContentUnavailableView(
                         viewModel.lastRefreshedAtByServer[server.id] == nil ? "No customer data yet" : "No controllers found",
@@ -954,9 +964,10 @@ struct ContentView: View {
 
     private func CustomerDetailView(serverId: UUID, customerId: Int) -> some View {
         // Use full history for the chart, regardless of currently selected day.
-        let history = snapshots
-            .filter { $0.serverId == serverId && $0.customerId == customerId }
-            .sorted(by: { $0.capturedAt < $1.capturedAt })
+        // Zero readings caught between two normal readings are left out of the chart.
+        let history = SnapshotHistory.validHistory(
+            snapshots.filter { $0.serverId == serverId && $0.customerId == customerId }
+        )
 
         let any = history.last
         let name = any?.customerName ?? "Customer \(customerId)"
@@ -970,6 +981,8 @@ struct ContentView: View {
             selectedDay: selectedDay,
             history: history
         )
+        // A new identity per customer, so the chart selection of the previous customer is not kept.
+        .id("\(serverId.uuidString)|\(customerId)")
     }
 
     private struct CustomerModulesDetailView: View {
@@ -1088,6 +1101,13 @@ struct ContentView: View {
                         Text(TableNumberFormat.string(zMeters))
                             .font(.callout)
                             .monospacedDigit()
+
+                        if let estimated = snap.estimatedMeterCount, estimated > 0 {
+                            Text("\(TableNumberFormat.string(estimated)) of the meters placed by estimate")
+                                .font(.callout)
+                                .foregroundStyle(.orange)
+                                .help("These meters could not be linked to a specific control unit. They are split between C and Z in proportion to the customer's modules.")
+                        }
 
                         Spacer()
                     }
@@ -1616,7 +1636,43 @@ struct ContentView: View {
     }
 
     private var latestSnapshots: [CustomerControllerSnapshot] {
-        latestSnapshots(in: scopedSnapshots)
+        refreshDerivedCacheIfNeeded()
+        return derivedCache.latest
+    }
+
+    /// A cheap fingerprint of the stored snapshots. Changes when rows are added or removed,
+    /// and when existing rows are rewritten by a sync or an ID change.
+    private var snapshotsSignature: SnapshotDerivedCache.Signature {
+        .init(
+            count: snapshots.count,
+            newest: snapshots.first?.capturedAt,
+            oldest: snapshots.last?.capturedAt,
+            generation: SnapshotHistory.dataGeneration
+        )
+    }
+
+    /// The views read the day's snapshots many times per screen update. They are derived once
+    /// per change of data or selected day instead of on every read.
+    private func refreshDerivedCacheIfNeeded() {
+        let signature = snapshotsSignature
+        if derivedCache.scopedSignature != signature || derivedCache.scopedDay != selectedDay {
+            let cal = Calendar.current
+            let start = cal.startOfDay(for: selectedDay)
+            let end = cal.date(byAdding: .day, value: 1, to: start) ?? start
+            derivedCache.scoped = snapshots.filter { $0.capturedAt >= start && $0.capturedAt < end }
+            derivedCache.latest = latestSnapshots(in: derivedCache.scoped)
+            derivedCache.scopedSignature = signature
+            derivedCache.scopedDay = selectedDay
+        }
+    }
+
+    private var cachedDailySeries: [SnapshotHistory.Day] {
+        let signature = snapshotsSignature
+        if derivedCache.seriesSignature != signature {
+            derivedCache.series = SnapshotHistory.dailySeries(snapshots)
+            derivedCache.seriesSignature = signature
+        }
+        return derivedCache.series
     }
 
     private var availableDays: Set<Date> {
@@ -1637,6 +1693,17 @@ struct ContentView: View {
         viewModel.isRefreshingServerIds.isEmpty == false
     }
 
+    /// Moves the selected day along at midnight when it was showing "today". Without this an app
+    /// left open overnight keeps showing yesterday, also after a new refresh.
+    private func followTodayIfNeeded() {
+        let today = Calendar.current.startOfDay(for: Date())
+        guard today != todayMarker else { return }
+        if selectedDay == todayMarker {
+            selectedDay = today
+        }
+        todayMarker = today
+    }
+
     private var membershipsSyncSignature: String {
         memberships
             .map { m in
@@ -1649,6 +1716,7 @@ struct ContentView: View {
 
     @MainActor
     private func reconcileNow(force: Bool = false) async {
+        followTodayIfNeeded()
         if SupabaseConfig.isConfigured == false { return }
         if isReconcilingSupabase { return }
         if force == false, let lastSupabaseSyncAt, Date().timeIntervalSince(lastSupabaseSyncAt) < 12 {
@@ -1675,10 +1743,8 @@ struct ContentView: View {
     }
 
     private var scopedSnapshots: [CustomerControllerSnapshot] {
-        let cal = Calendar.current
-        let start = cal.startOfDay(for: selectedDay)
-        let end = cal.date(byAdding: .day, value: 1, to: start) ?? start
-        return snapshots.filter { $0.capturedAt >= start && $0.capturedAt < end }
+        refreshDerivedCacheIfNeeded()
+        return derivedCache.scoped
     }
 
     private func latestSnapshots(in snaps: [CustomerControllerSnapshot]) -> [CustomerControllerSnapshot] {
@@ -1895,15 +1961,15 @@ struct ContentView: View {
 
     private var allModulesHistoryPoints: [AllModulesHistoryPoint] {
         // Match other pages: one historical point per day based on latest snapshot per server+customer.
-        let calendar = Calendar.current
-        let dayBuckets = Dictionary(grouping: snapshots, by: { calendar.startOfDay(for: $0.capturedAt) })
-        let captures = dayBuckets.keys.sorted()
+        // Suspect zero readings are left out and the last valid reading is carried forward,
+        // so a failed or partial refresh does not show up as a hole.
+        let series = cachedDailySeries
         var out: [AllModulesHistoryPoint] = []
-        out.reserveCapacity(captures.count * (ModuleClassifier.displayOrder.count + 1))
+        out.reserveCapacity(series.count * (ModuleClassifier.displayOrder.count + 1))
 
-        for capturedAt in captures {
-            let snapsForDay = dayBuckets[capturedAt] ?? []
-            let latestForDay = latestSnapshots(in: snapsForDay)
+        for entry in series {
+            let capturedAt = entry.day
+            let latestForDay = entry.snapshots
 
             var bucket: [ModuleType: Int] = [:]
             var dayTotal = 0
@@ -2068,7 +2134,13 @@ struct ContentView: View {
         }
         // Fallback for imported historical snapshots: include partner-linked customers
         // even if membership dates were not backfilled historically.
-        return memberships.filter { $0.partnerId == partnerId }
+        // Only for dates before the partner's first membership. If memberships had started
+        // by then and none is active, the customers were removed and must not be counted.
+        let all = memberships.filter { $0.partnerId == partnerId }
+        if all.contains(where: { $0.validFrom <= timestamp }) {
+            return []
+        }
+        return all
     }
 
     private func partnerCustomerRows(memberships: [PartnerCustomerMembership]) -> [PartnerCustomerRow] {
@@ -2077,19 +2149,30 @@ struct ContentView: View {
         return partnerCustomerRows(memberships: memberships, from: snaps)
     }
 
-    private func partnerCustomerRows(memberships: [PartnerCustomerMembership], from snaps: [CustomerControllerSnapshot]) -> [PartnerCustomerRow] {
+    private func snapshotIndex(_ snaps: [CustomerControllerSnapshot]) -> [String: CustomerControllerSnapshot] {
         var snapByKey: [String: CustomerControllerSnapshot] = [:]
         snapByKey.reserveCapacity(snaps.count)
         for s in snaps {
             snapByKey["\(s.serverId.uuidString)|\(s.customerId)"] = s
         }
+        return snapByKey
+    }
+
+    private func partnerCustomerRows(memberships: [PartnerCustomerMembership], from snaps: [CustomerControllerSnapshot]) -> [PartnerCustomerRow] {
+        partnerCustomerRows(memberships: memberships, index: snapshotIndex(snaps))
+    }
+
+    private func partnerCustomerRows(memberships: [PartnerCustomerMembership], index snapByKey: [String: CustomerControllerSnapshot]) -> [PartnerCustomerRow] {
 
         var out: [PartnerCustomerRow] = []
         out.reserveCapacity(memberships.count)
+        // A customer with two memberships of the same partner must only be counted once.
+        var countedKeys = Set<String>()
 
         for m in memberships {
             let key = "\(m.serverId.uuidString)|\(m.customerId)"
             guard let snap = snapByKey[key] else { continue }
+            guard countedKeys.insert("\(m.partnerId.uuidString)|\(key)").inserted else { continue }
 
             var moduleCounts: [ModuleType: Int] = [:]
             for entry in ModuleClassifier.orderedCounts(fromJSON: snap.moduleCountsJSON) {
@@ -2150,16 +2233,14 @@ struct ContentView: View {
     }
 
     private func partnerHistoryPoints(partnerId: UUID) -> [AllModulesHistoryPoint] {
-        let calendar = Calendar.current
-        let dayBuckets = Dictionary(grouping: snapshots, by: { calendar.startOfDay(for: $0.capturedAt) })
-        let captures = dayBuckets.keys.sorted()
+        let series = cachedDailySeries
         var out: [AllModulesHistoryPoint] = []
-        out.reserveCapacity(captures.count * (ModuleClassifier.displayOrder.count + 1))
+        out.reserveCapacity(series.count * (ModuleClassifier.displayOrder.count + 1))
 
-        for capturedDay in captures {
-            let snapsForDay = dayBuckets[capturedDay] ?? []
-            let latestForDay = latestSnapshots(in: snapsForDay)
-            let timestamp = snapsForDay.map(\.capturedAt).max() ?? capturedDay
+        for entry in series {
+            let capturedDay = entry.day
+            let latestForDay = entry.snapshots
+            let timestamp = entry.latestCapture
             let active = membershipsForPartner(partnerId: partnerId, at: timestamp)
             let rows = partnerCustomerRows(memberships: active, from: latestForDay)
             out.append(contentsOf: historyPoints(for: rows, capturedAt: capturedDay))
@@ -2169,21 +2250,21 @@ struct ContentView: View {
     }
 
     private var allPartnersHistoryPoints: [AllModulesHistoryPoint] {
-        let calendar = Calendar.current
-        let dayBuckets = Dictionary(grouping: snapshots, by: { calendar.startOfDay(for: $0.capturedAt) })
-        let captures = dayBuckets.keys.sorted()
+        let series = cachedDailySeries
         var out: [AllModulesHistoryPoint] = []
-        out.reserveCapacity(captures.count * (ModuleClassifier.displayOrder.count + 1))
+        out.reserveCapacity(series.count * (ModuleClassifier.displayOrder.count + 1))
 
-        for capturedDay in captures {
-            let snapsForDay = dayBuckets[capturedDay] ?? []
-            let latestForDay = latestSnapshots(in: snapsForDay)
-            let timestamp = snapsForDay.map(\.capturedAt).max() ?? capturedDay
+        for entry in series {
+            let capturedDay = entry.day
+            let latestForDay = entry.snapshots
+            let timestamp = entry.latestCapture
 
+            // One lookup table per day, shared by all partners.
+            let index = snapshotIndex(latestForDay)
             var rows: [PartnerCustomerRow] = []
             for partner in partners {
                 let active = membershipsForPartner(partnerId: partner.id, at: timestamp)
-                rows.append(contentsOf: partnerCustomerRows(memberships: active, from: latestForDay))
+                rows.append(contentsOf: partnerCustomerRows(memberships: active, index: index))
             }
             out.append(contentsOf: historyPoints(for: rows, capturedAt: capturedDay))
         }
@@ -2230,8 +2311,10 @@ struct ContentView: View {
         if let partner = partners.first(where: { $0.id == partnerId }) {
             // Delete partner and all memberships (historical too).
             for m in memberships where m.partnerId == partnerId {
+                modelContext.insert(DeletedRecord(id: m.id, tableName: SupabaseTable.memberships))
                 modelContext.delete(m)
             }
+            modelContext.insert(DeletedRecord(id: partner.id, tableName: SupabaseTable.partners))
             modelContext.delete(partner)
             Task {
                 await SupabaseSyncService.shared.syncAll(modelContext: modelContext)
@@ -3246,9 +3329,12 @@ struct ContentView: View {
                 do {
                     let client = try EconomicAPIClient.fromKeychain()
                     let data = try await client.fetchInvoicePDF(invoiceNumber: invoiceNumber)
+                    // Another invoice may have been selected while this one was downloading.
+                    guard selectedInvoiceNumber == invoiceNumber else { return }
                     pdfData = data
                     isLoadingPDF = false
                 } catch {
+                    guard selectedInvoiceNumber == invoiceNumber else { return }
                     invoiceError = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
                     isLoadingPDF = false
                 }
@@ -3327,3 +3413,22 @@ struct ContentView: View {
 }
 
 // (moved to navigation title)
+
+/// Derived snapshot data that is expensive to rebuild on every screen update.
+/// A plain class on purpose: filling it must not trigger a new update.
+final class SnapshotDerivedCache {
+    struct Signature: Equatable {
+        let count: Int
+        let newest: Date?
+        let oldest: Date?
+        let generation: Int
+    }
+
+    var scopedSignature: Signature?
+    var scopedDay: Date?
+    var scoped: [CustomerControllerSnapshot] = []
+    var latest: [CustomerControllerSnapshot] = []
+
+    var seriesSignature: Signature?
+    var series: [SnapshotHistory.Day] = []
+}

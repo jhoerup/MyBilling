@@ -58,3 +58,10 @@ create policy partner_customer_memberships_rw
     to authenticated
     using (auth.role() = 'authenticated')
     with check (auth.role() = 'authenticated');
+
+-- The publishable key alone should not be able to read anything either.
+-- With RLS on and no policy for anon it already gets no rows; this removes the grant as well.
+revoke select on public.gl_server_configs from anon;
+revoke select on public.customer_controller_snapshots from anon;
+revoke select on public.partners from anon;
+revoke select on public.partner_customer_memberships from anon;

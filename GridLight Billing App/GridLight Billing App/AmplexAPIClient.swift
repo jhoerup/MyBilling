@@ -620,6 +620,20 @@ struct Customer: Decodable, Identifiable {
     let name: String
     let timezone: String?
     let serverDomain: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, realmId, name, timezone, serverDomain
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(Int.self, forKey: .id)
+        realmId = try? container.decodeIfPresent(Int.self, forKey: .realmId)
+        // A single customer without a name must not make the whole customer list unreadable.
+        name = (try? container.decodeIfPresent(String.self, forKey: .name)) ?? ""
+        timezone = try? container.decodeIfPresent(String.self, forKey: .timezone)
+        serverDomain = try? container.decodeIfPresent(String.self, forKey: .serverDomain)
+    }
 }
 
 private func decodeSegments(from data: Data) throws -> [Segment] {
