@@ -1,0 +1,507 @@
+import Foundation
+import SwiftData
+
+enum SupabaseConfig {
+    nonisolated static let defaultProjectURL = "https://gxhhqbiymmgwlezzgiru.supabase.co"
+    nonisolated static let defaultPublishableKey = "sb_publishable_yv79mlxea-if78mg9EHB7w_oAF7YKjA"
+
+    nonisolated static var projectURL: URL? {
+        let fromEnv = ProcessInfo.processInfo.environment["SUPABASE_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = (fromEnv?.isEmpty == false) ? (fromEnv ?? defaultProjectURL) : defaultProjectURL
+        return URL(string: value)
+    }
+
+    nonisolated static var publishableKey: String {
+        let fromEnv = ProcessInfo.processInfo.environment["SUPABASE_PUBLISHABLE_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (fromEnv?.isEmpty == false) ? (fromEnv ?? defaultPublishableKey) : defaultPublishableKey
+    }
+
+    // Optional: when set, use a real Supabase user JWT for RLS-protected tables.
+    nonisolated static var accessToken: String? {
+        let fromEnv = ProcessInfo.processInfo.environment["SUPABASE_ACCESS_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let fromEnv, fromEnv.isEmpty == false else { return nil }
+        return fromEnv
+    }
+
+    nonisolated static var authorizationToken: String {
+        accessToken ?? publishableKey
+    }
+
+    nonisolated static var isConfigured: Bool {
+        projectURL != nil && publishableKey.isEmpty == false
+    }
+}
+
+actor SupabaseSyncService {
+    static let shared = SupabaseSyncService()
+
+    private let session: URLSession = .shared
+    private let encoder: JSONEncoder = {
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        return enc
+    }()
+    private let decoder: JSONDecoder = {
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        return dec
+    }()
+
+    @MainActor
+    func reconcileAll(modelContext: ModelContext) async {
+        await pullAll(modelContext: modelContext)
+        await syncAll(modelContext: modelContext)
+    }
+
+    @MainActor
+    func syncAll(modelContext: ModelContext) async {
+        guard SupabaseConfig.isConfigured else { return }
+
+        let servers = (try? modelContext.fetch(FetchDescriptor<GLServerConfig>())) ?? []
+        let partners = (try? modelContext.fetch(FetchDescriptor<Partner>())) ?? []
+        let memberships = (try? modelContext.fetch(FetchDescriptor<PartnerCustomerMembership>())) ?? []
+        let snapshots = (try? modelContext.fetch(FetchDescriptor<CustomerControllerSnapshot>())) ?? []
+        #if DEBUG
+        print("Supabase syncAll counts servers=\(servers.count) partners=\(partners.count) memberships=\(memberships.count) snapshots=\(snapshots.count)")
+        #endif
+
+        await syncServers(servers)
+        await syncPartners(partners)
+        await syncMemberships(memberships)
+        await syncSnapshots(snapshots)
+    }
+
+    @MainActor
+    func pullAll(modelContext: ModelContext) async {
+        guard SupabaseConfig.isConfigured else { return }
+
+        let remoteServers: [ServerRemoteRow] = await fetchAll(table: "gl_server_configs", order: "updated_at.asc")
+        let remotePartners: [PartnerRemoteRow] = await fetchAll(table: "partners", order: "updated_at.asc")
+        let remoteMemberships: [MembershipRemoteRow] = await fetchAll(table: "partner_customer_memberships", order: "valid_from.asc")
+        let remoteSnapshots: [SnapshotRemoteRow] = await fetchAll(table: "customer_controller_snapshots", order: "captured_at.asc")
+
+        var localServersById: [UUID: GLServerConfig] = [:]
+        for row in (try? modelContext.fetch(FetchDescriptor<GLServerConfig>())) ?? [] {
+            localServersById[row.id] = row
+        }
+        for row in remoteServers {
+            if let local = localServersById[row.id] {
+                local.name = row.name
+                local.servicesRootURLString = row.services_root_url_string
+                local.username = row.username
+                local.isEnabled = row.is_enabled
+                local.createdAt = row.created_at
+                local.updatedAt = row.updated_at
+            } else {
+                modelContext.insert(
+                    GLServerConfig(
+                        id: row.id,
+                        name: row.name,
+                        servicesRootURLString: row.services_root_url_string,
+                        username: row.username,
+                        isEnabled: row.is_enabled,
+                        createdAt: row.created_at,
+                        updatedAt: row.updated_at
+                    )
+                )
+            }
+        }
+
+        var localPartnersById: [UUID: Partner] = [:]
+        for row in (try? modelContext.fetch(FetchDescriptor<Partner>())) ?? [] {
+            localPartnersById[row.id] = row
+        }
+        for row in remotePartners {
+            if let local = localPartnersById[row.id] {
+                local.name = row.name
+                local.createdAt = row.created_at
+                local.updatedAt = row.updated_at
+            } else {
+                modelContext.insert(
+                    Partner(
+                        id: row.id,
+                        name: row.name,
+                        createdAt: row.created_at,
+                        updatedAt: row.updated_at
+                    )
+                )
+            }
+        }
+
+        var localMembershipsById: [UUID: PartnerCustomerMembership] = [:]
+        for row in (try? modelContext.fetch(FetchDescriptor<PartnerCustomerMembership>())) ?? [] {
+            localMembershipsById[row.id] = row
+        }
+        for row in remoteMemberships {
+            if let local = localMembershipsById[row.id] {
+                local.partnerId = row.partner_id
+                local.partnerName = row.partner_name
+                local.serverId = row.server_id
+                local.serverName = row.server_name
+                local.customerId = row.customer_id
+                local.customerName = row.customer_name
+                local.validFrom = row.valid_from
+                local.validTo = row.valid_to
+            } else {
+                modelContext.insert(
+                    PartnerCustomerMembership(
+                        id: row.id,
+                        partnerId: row.partner_id,
+                        partnerName: row.partner_name,
+                        serverId: row.server_id,
+                        serverName: row.server_name,
+                        customerId: row.customer_id,
+                        customerName: row.customer_name,
+                        validFrom: row.valid_from,
+                        validTo: row.valid_to
+                    )
+                )
+            }
+        }
+
+        var localSnapshotsById: [UUID: CustomerControllerSnapshot] = [:]
+        for row in (try? modelContext.fetch(FetchDescriptor<CustomerControllerSnapshot>())) ?? [] {
+            localSnapshotsById[row.id] = row
+        }
+        for row in remoteSnapshots {
+            if let local = localSnapshotsById[row.id] {
+                local.serverId = row.server_id
+                local.serverName = row.server_name
+                local.customerId = row.customer_id
+                local.customerName = row.customer_name
+                local.controllerCount = row.controller_count
+                local.moduleCountsJSON = row.module_counts_json
+                local.cMeterCount = row.c_meter_count
+                local.zMeterCount = row.z_meter_count
+                local.capturedAt = row.captured_at
+            } else {
+                modelContext.insert(
+                    CustomerControllerSnapshot(
+                        id: row.id,
+                        serverId: row.server_id,
+                        serverName: row.server_name,
+                        customerId: row.customer_id,
+                        customerName: row.customer_name,
+                        controllerCount: row.controller_count,
+                        moduleCountsJSON: row.module_counts_json,
+                        cMeterCount: row.c_meter_count,
+                        zMeterCount: row.z_meter_count,
+                        capturedAt: row.captured_at
+                    )
+                )
+            }
+        }
+
+        #if DEBUG
+        print("Supabase pullAll merged servers=\(remoteServers.count) partners=\(remotePartners.count) memberships=\(remoteMemberships.count) snapshots=\(remoteSnapshots.count)")
+        #endif
+    }
+
+    @MainActor
+    func syncServers(_ servers: [GLServerConfig]) async {
+        let payload = servers.map(ServerPayload.init)
+        _ = await upsert(table: "gl_server_configs", conflictColumn: "id", rows: payload)
+    }
+
+    @MainActor
+    func syncPartners(_ partners: [Partner]) async {
+        let payload = partners.map(PartnerPayload.init)
+        _ = await upsert(table: "partners", conflictColumn: "id", rows: payload)
+    }
+
+    @MainActor
+    func syncMemberships(_ memberships: [PartnerCustomerMembership]) async {
+        #if DEBUG
+        print("Supabase syncMemberships count=\(memberships.count)")
+        #endif
+        let payload = memberships.map(MembershipPayload.init)
+        _ = await upsert(table: "partner_customer_memberships", conflictColumn: "id", rows: payload)
+    }
+
+    @MainActor
+    func syncSnapshots(_ snapshots: [CustomerControllerSnapshot]) async {
+        let payload = snapshots.map(SnapshotPayload.init)
+        let success = await upsert(table: "customer_controller_snapshots", conflictColumn: "id", rows: payload)
+        guard success == false else { return }
+
+        // Backward-compatibility: if remote schema hasn't been migrated yet, retry without new meter columns.
+        let legacyPayload = snapshots.map(SnapshotLegacyPayload.init)
+        _ = await upsert(table: "customer_controller_snapshots", conflictColumn: "id", rows: legacyPayload)
+    }
+
+    private func upsert<T: Encodable>(table: String, conflictColumn: String, rows: [T]) async -> Bool {
+        guard rows.isEmpty == false else { return true }
+        guard let baseURL = SupabaseConfig.projectURL else { return false }
+
+        let chunkSize = 400
+        var offset = 0
+        while offset < rows.count {
+            let end = min(offset + chunkSize, rows.count)
+            let chunk = Array(rows[offset..<end])
+            let success = await upsertChunk(table: table, conflictColumn: conflictColumn, rows: chunk, baseURL: baseURL)
+            if success == false {
+                return false
+            }
+            offset = end
+        }
+        return true
+    }
+
+    private func upsertChunk<T: Encodable>(table: String, conflictColumn: String, rows: [T], baseURL: URL) async -> Bool {
+        var components = URLComponents(url: baseURL.appendingPathComponent("rest/v1/\(table)"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "on_conflict", value: conflictColumn)]
+        guard let url = components?.url else { return false }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("resolution=merge-duplicates,return=minimal", forHTTPHeaderField: "Prefer")
+        request.setValue(SupabaseConfig.publishableKey, forHTTPHeaderField: "apikey")
+        request.setValue("Bearer \(SupabaseConfig.authorizationToken)", forHTTPHeaderField: "Authorization")
+
+        do {
+            request.httpBody = try encoder.encode(rows)
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                #if DEBUG
+                let message = String(data: data, encoding: .utf8) ?? "<non-utf8 response>"
+                print("Supabase upsert failed [\(table)] status=\((response as? HTTPURLResponse)?.statusCode ?? -1) body=\(message)")
+                #endif
+                return false
+            }
+            return true
+        } catch {
+            // Keep app non-blocking; sync errors are intentionally silent in UI flow.
+            #if DEBUG
+            print("Supabase upsert error [\(table)]: \(error)")
+            #endif
+            return false
+        }
+    }
+
+    private func fetchAll<T: Decodable>(table: String, order: String, pageSize: Int = 1000) async -> [T] {
+        guard let baseURL = SupabaseConfig.projectURL else { return [] }
+        var out: [T] = []
+        var offset = 0
+
+        while true {
+            var components = URLComponents(url: baseURL.appendingPathComponent("rest/v1/\(table)"), resolvingAgainstBaseURL: false)
+            components?.queryItems = [
+                URLQueryItem(name: "select", value: "*"),
+                URLQueryItem(name: "order", value: order),
+                URLQueryItem(name: "limit", value: String(pageSize)),
+                URLQueryItem(name: "offset", value: String(offset))
+            ]
+            guard let url = components?.url else { return out }
+
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.setValue(SupabaseConfig.publishableKey, forHTTPHeaderField: "apikey")
+            request.setValue("Bearer \(SupabaseConfig.authorizationToken)", forHTTPHeaderField: "Authorization")
+
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    #if DEBUG
+                    let message = String(data: data, encoding: .utf8) ?? "<non-utf8 response>"
+                    print("Supabase fetch failed [\(table)] status=\((response as? HTTPURLResponse)?.statusCode ?? -1) body=\(message)")
+                    #endif
+                    return out
+                }
+
+                let chunk = try decoder.decode([T].self, from: data)
+                out.append(contentsOf: chunk)
+                if chunk.count < pageSize { break }
+                offset += pageSize
+            } catch {
+                #if DEBUG
+                print("Supabase fetch error [\(table)]: \(error)")
+                #endif
+                return out
+            }
+        }
+
+        return out
+    }
+}
+
+private struct ServerPayload: Encodable {
+    let id: UUID
+    let name: String
+    let services_root_url_string: String
+    let username: String
+    let is_enabled: Bool
+    let created_at: Date
+    let updated_at: Date
+
+    init(_ server: GLServerConfig) {
+        id = server.id
+        name = server.name
+        services_root_url_string = server.servicesRootURLString
+        username = server.username
+        is_enabled = server.isEnabled
+        created_at = server.createdAt
+        updated_at = server.updatedAt
+    }
+}
+
+private struct PartnerPayload: Encodable {
+    let id: UUID
+    let name: String
+    let created_at: Date
+    let updated_at: Date
+
+    init(_ partner: Partner) {
+        id = partner.id
+        name = partner.name
+        created_at = partner.createdAt
+        updated_at = partner.updatedAt
+    }
+}
+
+private struct MembershipPayload: Encodable {
+    let id: UUID
+    let partner_id: UUID
+    let partner_name: String
+    let server_id: UUID
+    let server_name: String
+    let customer_id: Int
+    let customer_name: String?
+    let valid_from: Date
+    let valid_to: Date?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case partner_id
+        case partner_name
+        case server_id
+        case server_name
+        case customer_id
+        case customer_name
+        case valid_from
+        case valid_to
+    }
+
+    init(_ membership: PartnerCustomerMembership) {
+        id = membership.id
+        partner_id = membership.partnerId
+        partner_name = membership.partnerName
+        server_id = membership.serverId
+        server_name = membership.serverName
+        customer_id = membership.customerId
+        customer_name = membership.customerName
+        valid_from = membership.validFrom
+        valid_to = membership.validTo
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(partner_id, forKey: .partner_id)
+        try container.encode(partner_name, forKey: .partner_name)
+        try container.encode(server_id, forKey: .server_id)
+        try container.encode(server_name, forKey: .server_name)
+        try container.encode(customer_id, forKey: .customer_id)
+        if let customer_name {
+            try container.encode(customer_name, forKey: .customer_name)
+        } else {
+            try container.encodeNil(forKey: .customer_name)
+        }
+        try container.encode(valid_from, forKey: .valid_from)
+        if let valid_to {
+            try container.encode(valid_to, forKey: .valid_to)
+        } else {
+            try container.encodeNil(forKey: .valid_to)
+        }
+    }
+}
+
+private struct SnapshotPayload: Encodable {
+    let id: UUID
+    let server_id: UUID
+    let server_name: String
+    let customer_id: Int
+    let customer_name: String?
+    let controller_count: Int
+    let module_counts_json: String?
+    let c_meter_count: Int
+    let z_meter_count: Int
+    let captured_at: Date
+
+    init(_ snapshot: CustomerControllerSnapshot) {
+        id = snapshot.id
+        server_id = snapshot.serverId
+        server_name = snapshot.serverName
+        customer_id = snapshot.customerId
+        customer_name = snapshot.customerName
+        controller_count = snapshot.controllerCount
+        module_counts_json = snapshot.moduleCountsJSON
+        c_meter_count = snapshot.cMeterCount ?? 0
+        z_meter_count = snapshot.zMeterCount ?? 0
+        captured_at = snapshot.capturedAt
+    }
+}
+
+private struct SnapshotLegacyPayload: Encodable {
+    let id: UUID
+    let server_id: UUID
+    let server_name: String
+    let customer_id: Int
+    let customer_name: String?
+    let controller_count: Int
+    let module_counts_json: String?
+    let captured_at: Date
+
+    init(_ snapshot: CustomerControllerSnapshot) {
+        id = snapshot.id
+        server_id = snapshot.serverId
+        server_name = snapshot.serverName
+        customer_id = snapshot.customerId
+        customer_name = snapshot.customerName
+        controller_count = snapshot.controllerCount
+        module_counts_json = snapshot.moduleCountsJSON
+        captured_at = snapshot.capturedAt
+    }
+}
+
+private struct ServerRemoteRow: Decodable {
+    let id: UUID
+    let name: String
+    let services_root_url_string: String
+    let username: String
+    let is_enabled: Bool
+    let created_at: Date
+    let updated_at: Date
+}
+
+private struct PartnerRemoteRow: Decodable {
+    let id: UUID
+    let name: String
+    let created_at: Date
+    let updated_at: Date
+}
+
+private struct MembershipRemoteRow: Decodable {
+    let id: UUID
+    let partner_id: UUID
+    let partner_name: String
+    let server_id: UUID
+    let server_name: String
+    let customer_id: Int
+    let customer_name: String?
+    let valid_from: Date
+    let valid_to: Date?
+}
+
+private struct SnapshotRemoteRow: Decodable {
+    let id: UUID
+    let server_id: UUID
+    let server_name: String
+    let customer_id: Int
+    let customer_name: String?
+    let controller_count: Int
+    let module_counts_json: String?
+    let c_meter_count: Int?
+    let z_meter_count: Int?
+    let captured_at: Date
+}

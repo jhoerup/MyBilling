@@ -1,0 +1,23 @@
+.DS_Store
+
+# Local tooling
+.venv/
+GridLightAPI.txt
+
+# Xcode / Swift
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.xccheckout
+*.xcscmblueprint
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+.build/
+.swiftpm/
+
+
+# Local secrets (never commit)
+Secrets.swift
